@@ -453,3 +453,64 @@ async def test_lenient_schema_mode_and_message_hooks():
 def test_invalid_validate_xml_value():
     with pytest.raises(ValueError):
         OpenADRServer(vtn_id='x', validate_xml='sometimes')
+
+
+# ---------------------------------------------------------------------------------------------
+# VEN side: on_event may return (opt_type, response_code, description); text report values
+# ---------------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_ven_event_handler_can_nak_with_response_code():
+    loop = asyncio.get_running_loop()
+    callback_future = loop.create_future()
+
+    async def event_callback(ven_id, event_id, opt_type, response_code, response_description):
+        callback_future.set_result((opt_type, response_code, response_description))
+
+    async def on_event(event):
+        return 'optOut', 460, 'Signal not supported'
+
+    server, url = make_server()
+    server.add_handler('on_create_party_registration', on_create_party_registration)
+    await server.run_async()
+    server.add_event(ven_id='ven123', signal_name='SIMPLE', signal_type='level',
+                     intervals=[{'dtstart': datetime.now(timezone.utc) + timedelta(minutes=1),
+                                 'duration': timedelta(minutes=10), 'signal_payload': 2}],
+                     callback=event_callback)
+    client = OpenADRClient(ven_name='myven', vtn_url=url)
+    client.add_handler('on_event', on_event)
+    try:
+        await client.create_party_registration()
+        await client.sync_events()
+        assert await asyncio.wait_for(callback_future, 5) == ('optOut', 460, 'Signal not supported')
+    finally:
+        await client.stop()
+        await server.stop()
+
+
+def test_normalize_event_result():
+    norm = OpenADRClient._normalize_event_result
+    assert norm('optIn') == {'opt_type': 'optIn', 'response_code': 200, 'response_description': 'OK'}
+    assert norm(('optOut', 460)) == {'opt_type': 'optOut', 'response_code': 460, 'response_description': 'OK'}
+    assert norm({'opt_type': 'optOut', 'response_code': 461}) == \
+        {'opt_type': 'optOut', 'response_code': 461, 'response_description': 'OK'}
+
+
+@pytest.mark.asyncio
+async def test_ven_text_report_value_is_sent_as_single_interval():
+    client = OpenADRClient(ven_name='myven', vtn_url='http://localhost:1/OpenADR2/Simple/2.0b')
+    client.ven_id = 'ven123'
+
+    async def vendor_name():
+        return 'Acme HVAC'
+
+    client.add_report(callback=vendor_name, resource_id='hvac1', report_specifier_id='x-AHRI_STATIC',
+                      report_name='x-AHRI_STATIC', r_id='Vendor_Name', measurement='Name of manufacturer',
+                      unit='customUnit', report_duration=timedelta(hours=1))
+    client.report_requests.append({'report_request_id': 'rr1', 'report_specifier_id': 'x-AHRI_STATIC',
+                                   'report_back_duration': None, 'r_ids': ['Vendor_Name'],
+                                   'granularity': timedelta(seconds=60), 'job': None})
+    await client.update_report('rr1')
+    report = await client.pending_reports.get()
+    assert len(report.intervals) == 1
+    assert report.intervals[0].report_payload.value == 'Acme HVAC'

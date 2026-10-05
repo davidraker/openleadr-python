@@ -893,7 +893,9 @@ class OpenADRClient:
                     result = report_callback()
                     if asyncio.iscoroutine(result):
                         result = await result
-                    if isinstance(result, (int, float)):
+                    if isinstance(result, (int, float, str, bool)) or result is None \
+                            or not hasattr(result, '__iter__'):
+                        # A single current value (number, or text for non-conforming data items)
                         result = [(datetime.now(timezone.utc), result)]
                     for dt, value in result:
                         logger.info(f"Adding {dt}, {value} to report")
@@ -1176,6 +1178,10 @@ class OpenADRClient:
                     result = self.on_event(event)
                 if asyncio.iscoroutine(result):
                     result = await result
+                # The handler may return just the opt type, or a tuple of
+                # (opt_type, response_code[, response_description]) to e.g. NAK an unsupported
+                # signal with response code 460.
+                result = self._normalize_event_result(result)
                 results.append(result)
                 if event_status in (enums.EVENT_STATUS.COMPLETED, enums.EVENT_STATUS.CANCELLED) \
                         and event_id in self.responded_events:
@@ -1183,24 +1189,14 @@ class OpenADRClient:
                 else:
                     self.responded_events[event_id] = result
             for i, result in enumerate(results):
-                if result not in ('optIn', 'optOut') and events[i]['response_required'] == 'always':
+                if result['opt_type'] not in ('optIn', 'optOut') and events[i]['response_required'] == 'always':
                     logger.error("Your on_event or on_update_event handler must return 'optIn' or 'optOut'; "
-                                 f"you supplied {result}. Please fix your on_event handler.")
-                    results[i] = 'optOut'
+                                 f"you supplied {result['opt_type']}. Please fix your on_event handler.")
+                    results[i] = self._normalize_event_result('optOut')
         except Exception as err:
             logger.error("Your on_event handler encountered an error. Will Opt Out of the event. "
                          f"The error was {err.__class__.__name__}: {str(err)}")
-            results = ['optOut'] * len(events)
-
-        # event_responses = [{'response_code': 200,
-        #                     'response_description': 'OK',
-        #                     'opt_type': results[i],
-        #                     'request_id': message['request_id'],
-        #                     'modification_number': events[i]['event_descriptor']['modification_number'],
-        #                     'event_id': events[i]['event_descriptor']['event_id']}
-        #                    for i, event in enumerate(events)
-        #                    if event['response_required'] == 'always'
-        #                    and not utils.determine_event_status(event['active_period']) == 'completed']
+            results = [self._normalize_event_result('optOut')] * len(events)
 
         event_responses = []
         for i, event in enumerate(events):
@@ -1209,15 +1205,19 @@ class OpenADRClient:
                     signals = event['event_signals']
                 else:
                     signals = event['event_signals']['event_signals']
+                # The handler may supply its own response code (for example 460); otherwise an
+                # event carrying a signal name outside the profile is answered with 460.
+                response_code = results[i]['response_code']
+                response_description = results[i]['response_description']
                 j = 0
-                response_code = 200
                 while (j < len(signals) and response_code == 200):
                     if not signals[j]['signal_name'] in enums.SIGNAL_NAME.values:
                         response_code = enums.STATUS_CODES.SIGNAL_NOT_SUPPORTED
+                        response_description = 'ERROR'
                     j += 1
                 event_responses.append({'response_code': response_code,
-                                        'response_description': 'OK' if response_code == 200 else 'ERROR',
-                                        'opt_type': results[i],
+                                        'response_description': response_description,
+                                        'opt_type': results[i]['opt_type'],
                                         'request_id': message['request_id'],
                                         'modification_number': events[i]['event_descriptor']['modification_number'],
                                         'event_id': events[i]['event_descriptor']['event_id']})
@@ -1237,6 +1237,24 @@ class OpenADRClient:
             # logger.info(response_type, response_payload)
         else:
             logger.info("Not sending any event responses, because a response was not required/allowed by the VTN.")
+
+    @staticmethod
+    def _normalize_event_result(result):
+        """
+        Normalize the return value of on_event / on_update_event to a dict with
+        opt_type, response_code and response_description.
+        """
+        if isinstance(result, dict) and 'opt_type' in result:
+            return {'opt_type': result.get('opt_type'),
+                    'response_code': result.get('response_code', 200),
+                    'response_description': result.get('response_description', 'OK')}
+        if isinstance(result, (tuple, list)):
+            opt_type = result[0] if len(result) > 0 else None
+            response_code = result[1] if len(result) > 1 else 200
+            response_description = result[2] if len(result) > 2 else 'OK'
+            return {'opt_type': opt_type, 'response_code': response_code,
+                    'response_description': response_description}
+        return {'opt_type': result, 'response_code': 200, 'response_description': 'OK'}
 
     async def _event_status_log(self):
         """
