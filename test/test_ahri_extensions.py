@@ -514,3 +514,52 @@ async def test_ven_text_report_value_is_sent_as_single_interval():
     report = await client.pending_reports.get()
     assert len(report.intervals) == 1
     assert report.intervals[0].report_payload.value == 'Acme HVAC'
+
+
+@pytest.mark.asyncio
+async def test_update_report_with_multiple_payloads_per_interval():
+    """IntervalType allows several oadrReportPayload elements per interval; each must be delivered."""
+    loop = asyncio.get_running_loop()
+    update_future = loop.create_future()
+    received = {}
+
+    async def on_update_report(report):
+        update_future.set_result(report)
+
+    def make_callback(r_id):
+        async def cb(values):
+            received[r_id] = values
+        return cb
+
+    server, url = make_server()
+    server.add_handler('on_create_party_registration', on_create_party_registration)
+    server.add_handler('on_update_report', on_update_report)
+    server.services['report_service'].report_callbacks[('rr1', 'Inst Power')] = make_callback('Inst Power')
+    server.services['report_service'].report_callbacks[('rr1', 'Operational State')] = make_callback('Operational State')
+    await server.run_async()
+    client = OpenADRClient(ven_name='myven', vtn_url=url)
+    try:
+        await client.create_party_registration()
+        second = ('<oadr:oadrReportPayload><ei:rID>Operational State</ei:rID><ei:payloadFloat><ei:value>2</ei:value>'
+                  '</ei:payloadFloat></oadr:oadrReportPayload>')
+        message = _update_report_message('<ei:payloadFloat><ei:value>4200.0</ei:value></ei:payloadFloat>')
+        message = message.replace('</oadr:oadrReportPayload>', '</oadr:oadrReportPayload>' + second, 1)
+        validate_xml_schema(message)
+        response_type, _ = await client._perform_request('EiReport', message)
+        assert response_type == 'oadrUpdatedReport'
+        report = await asyncio.wait_for(update_future, 5)
+        assert report['intervals'][0]['report_payload'][0]['value'] == 4200.0
+        assert received['Inst Power'][0][1] == 4200.0
+        assert received['Operational State'][0][1] == 2.0
+    finally:
+        await client.stop()
+        await server.stop()
+
+
+def test_error_response_types_and_measurement_namespaces():
+    from openleadr.service import VTNService
+    service = VTNService('vtn')
+    assert service.error_response('oadrCreatePartyRegistration', 452, 'x')[0] == 'oadrResponse'
+    assert service.error_response('oadrRequestEvent', 452, 'x')[0] == 'oadrDistributeEvent'
+    assert service.error_response('oadrPoll', 452, 'x')[0] == 'oadrResponse'
+    assert 'currencyPerKW' in enums._MEASUREMENT_NAMESPACES

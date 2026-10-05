@@ -231,8 +231,8 @@ class VTNService:
         return response_type, response_payload
 
     def error_response(self, message_type, error_code, error_description):
-        if message_type == 'oadrCreatePartyRegistration':
-            response_type = 'oadrCreatedPartyRegistration'
+        # Note: registration errors are deliberately sent as oadrResponse; an
+        # oadrCreatedPartyRegistration without profiles would not validate against the schema.
         if message_type == 'oadrRequestEvent':
             response_type = 'oadrDistributeEvent'
         else:
