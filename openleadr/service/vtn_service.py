@@ -20,6 +20,7 @@ import logging
 import traceback
 
 from aiohttp import web
+from lxml import etree
 from lxml.etree import XMLSyntaxError
 from signxml.exceptions import InvalidSignature
 
@@ -34,6 +35,8 @@ logger = logging.getLogger('openleadr')
 class VTNService:
 
     verify_message_signatures = True
+    validate_xml_mode = 'strict'    # 'strict': reject schema-invalid messages (HTTP 400);
+                                    # 'lenient': log, fire the 'schema_violation' hook and continue.
 
     def __init__(self, vtn_id):
         self.vtn_id = vtn_id
@@ -46,6 +49,13 @@ class VTNService:
         """
         Handle all incoming POST requests.
         """
+        message_type = None
+        message_payload = {}
+        response_type = None
+        response_payload = {}
+        schema_error = None
+        content = None
+        remote = request.remote
         try:
             # Check the Content-Type header
             content_type = request.headers.get('content-type', '')
@@ -57,10 +67,22 @@ class VTNService:
             hooks.call('before_parse', content)
 
             # Validate the message to the XML Schema
-            message_tree = validate_xml_schema(content)
+            try:
+                message_tree = validate_xml_schema(content)
+            except XMLSyntaxError as err:
+                if self.validate_xml_mode != 'lenient':
+                    raise
+                schema_error = str(err)
+                logger.warning(f"Incoming message failed XML schema validation; continuing "
+                               f"because validate_xml_mode is 'lenient': {err}")
+                await hooks.call_async('schema_violation', content, err, remote)
+                # Re-parse without schema validation (raises for malformed XML)
+                message_tree = etree.fromstring(content)
 
             # Parse the message to a type and payload dict
             message_type, message_payload = parse_message(content)
+            await hooks.call_async('message_received', message_type, message_payload.get('ven_id'),
+                                   content, message_payload, remote, schema_error)
 
             if message_type == 'oadrResponse':
                 raise errors.SendEmptyHTTPResponse()
@@ -121,6 +143,7 @@ class VTNService:
                                     status=HTTPStatus.OK,
                                     content_type='application/xml')
         except errors.SendEmptyHTTPResponse:
+            response_type, response_payload = None, {}
             response = web.Response(text='',
                                     status=HTTPStatus.OK,
                                     content_type='application/xml')
@@ -135,24 +158,30 @@ class VTNService:
                                     content_type='application/xml')
         except errors.HTTPError as err:
             # If we throw a http-related error, deal with it here
+            response_type, response_payload = None, {}
             response = web.Response(text=err.response_description,
                                     status=err.response_code)
         except XMLSyntaxError as err:
             logger.warning(f"XML schema validation of incoming message failed: {err}.")
+            await hooks.call_async('schema_violation', content, err, remote)
+            response_type, response_payload = None, {}
             response = web.Response(text=f'XML failed validation: {err}',
                                     status=HTTPStatus.BAD_REQUEST)
         except errors.FingerprintMismatch as err:
             logger.warning(err)
+            response_type, response_payload = None, {}
             response = web.Response(text=str(err),
                                     status=HTTPStatus.FORBIDDEN)
         except InvalidSignature:
             logger.warning("Incoming message had invalid signature, ignoring.")
+            response_type, response_payload = None, {}
             response = web.Response(text='Invalid Signature',
                                     status=HTTPStatus.FORBIDDEN)
         except Exception as err:
             # In case of some other error, return a HTTP 500
             logger.error(f"The VTN server encountered an error: {err.__class__.__name__}: {err}")
             logger.error(traceback.format_exc())
+            response_type, response_payload = None, {}
             response = web.Response(status=HTTPStatus.INTERNAL_SERVER_ERROR)
         else:
             # We've successfully handled this message
@@ -161,6 +190,9 @@ class VTNService:
                                     status=HTTPStatus.OK,
                                     content_type='application/xml')
         hooks.call('before_respond', response.text)
+        await hooks.call_async('message_sent', response_type,
+                               response_payload.get('ven_id') or message_payload.get('ven_id'),
+                               response.text, response_payload, message_type, response.status)
         return response
 
     async def handle_message(self, message_type, message_payload):

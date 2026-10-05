@@ -44,10 +44,10 @@ def preflight_message(message_type, message_payload):
 
 def _preflight_oadrRegisterReport(message_payload):
     for report in message_payload['reports']:
-        # Check that the report name is preceded by METADATA_ when registering reports
-        if report['report_name'] in enums.REPORT_NAME.values \
-                and not report['report_name'].startswith("METADATA"):
-            report['report_name'] = 'METADATA_' + report['report_name']
+        # Check that the report name is preceded by METADATA_ when registering reports.
+        # Extension names (x-...) get the x-METADATA_ prefix so they remain valid tokens.
+        if not utils.is_metadata_report_name(report['report_name']):
+            report['report_name'] = utils.metadata_report_name(report['report_name'])
 
         # Check that the measurement name and description match according to the schema
         for report_description in report['report_descriptions']:

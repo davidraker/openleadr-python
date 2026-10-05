@@ -188,7 +188,7 @@ class OpenADRClient:
 
         setattr(self, handler, callback)
 
-    def add_report(self, callback, resource_id, measurement=None,
+    def add_report(self, callback, resource_id, measurement: str | dict | objects.Measurement = None,
                    data_collection_mode='incremental',
                    report_specifier_id=None, r_id=None,
                    report_name=enums.REPORT_NAME.TELEMETRY_USAGE,
@@ -286,13 +286,13 @@ class OpenADRClient:
                                 "with data_collection_mode 'full'.")
 
         # Determine the correct item name, item description and unit
-        if report_name == 'TELEMETRY_STATUS':
+        if report_name == 'TELEMETRY_STATUS' or measurement is None:
             item_base = None
         elif isinstance(measurement, objects.Measurement):
             item_base = measurement
         elif isinstance(measurement, dict):
             utils.validate_report_measurement_dict(measurement)
-            power_attributes = object.PowerAttributes(**measurement.get('power_attributes')) or None
+            power_attributes = objects.PowerAttributes(**pa) if (pa := measurement.get('power_attributes', {})) else None
             item_base = objects.Measurement(name=measurement['name'],
                                             description=measurement['description'],
                                             unit=measurement['unit'],
@@ -306,15 +306,16 @@ class OpenADRClient:
                                             unit=unit,
                                             scale=scale)
 
-        if report_name != 'TELEMETRY_STATUS' and scale is not None:
+        if item_base is not None and scale is not None:
             if item_base.scale is not None:
                 if scale in enums.SI_SCALE_CODE.values:
                     item_base.scale = scale
             else:
-                raise ValueError("The 'scale' argument must be one of '{'. ',join(enums.SI_SCALE_CODE.values)}")
+                raise ValueError(f"The 'scale' argument must be one of '{'. '.join(enums.SI_SCALE_CODE.values)}")
 
         # Check if unit is compatible
-        if unit is not None and unit != item_base.unit and unit not in item_base.acceptable_units:
+        if item_base is not None and unit is not None and unit != item_base.unit \
+                and unit not in item_base.acceptable_units:
             logger.warning(f"The supplied unit {unit} for measurement {measurement} "
                            f"will be ignored, {item_base.unit} will be used instead. "
                            f"Allowed units for this measurement are: "
@@ -765,8 +766,42 @@ class OpenADRClient:
 
     async def cancel_report(self, payload):
         """
-        Cancel this report.
+        Cancel a report that the VTN requested earlier (oadrCancelReport), optionally sending
+        the data collected so far first, and confirm with an oadrCanceledReport message.
+
+        :param payload dict: The oadrCancelReport dict from the VTN (report_request_id,
+                             report_to_follow, request_id).
         """
+        report_request_id = payload.get('report_request_id')
+        report_to_follow = payload.get('report_to_follow', False)
+        report_request = utils.find_by(self.report_requests, 'report_request_id', report_request_id)
+        if report_request is None:
+            logger.warning(f"The VTN asked us to cancel report request {report_request_id}, "
+                           "which we do not know.")
+        else:
+            if report_to_follow:
+                try:
+                    await self.update_report(report_request_id)
+                except Exception as err:
+                    logger.error(f"Could not send the final report for cancelled report request "
+                                 f"{report_request_id}: {err.__class__.__name__}: {err}")
+            job = report_request.get('job')
+            if job is not None:
+                try:
+                    job.remove()
+                except Exception:
+                    pass
+            self.report_requests.remove(report_request)
+            self.incomplete_reports.pop(report_request_id, None)
+
+        pending_reports = [{'report_request_id': rr['report_request_id']} for rr in self.report_requests]
+        message = self._create_message('oadrCanceledReport',
+                                       response={'response_code': 200,
+                                                 'response_description': 'OK',
+                                                 'request_id': payload.get('request_id')},
+                                       ven_id=self.ven_id,
+                                       pending_reports=pending_reports)
+        await self._perform_request('EiReport', message)
 
     async def _report_queue_worker(self):
         """
@@ -897,7 +932,7 @@ class OpenADRClient:
             logger.error(f"{err.__class__.__name__}: {str(err)}")
             return None, {}
         except Exception as err:
-            logger.error(f"Request error {err.__class__.__name__}:{err}")
+            logger.error(f"Request error from service: {service} --- {err.__class__.__name__}:{err}")
             return None, {}
         if len(content) == 0:
             return None
@@ -1039,6 +1074,18 @@ class OpenADRClient:
             if 'report_requests' in response_payload:
                 for report_request in response_payload['report_requests']:
                     await self.create_report(report_request)
+                # Confirm the created reports to the VTN
+                message = self._create_message('oadrCreatedReport',
+                                               response={'response_code': 200,
+                                                         'response_description': 'OK',
+                                                         'request_id': response_payload.get('request_id')},
+                                               ven_id=self.ven_id,
+                                               pending_reports=[{'report_request_id': rr['report_request_id']}
+                                                                for rr in self.report_requests])
+                await self._perform_request('EiReport', message)
+
+        elif response_type == 'oadrCancelReport':
+            await self.cancel_report(response_payload)
 
         elif response_type == 'oadrRegisterReport':
             # We don't support receiving reports from the VTN at this moment

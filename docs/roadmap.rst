@@ -21,6 +21,34 @@ Version Main features
 Changelog
 ---------
 
+openleadr 0.5.35 (ahri-1380 fork)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Unreleased. Extensions made to support the AHRI 1380 VTN test tool:
+
+- Extension (``x-``) report names are fully supported on the VTN side. The METADATA prefix is
+  stripped with ``utils.strip_metadata_prefix`` (handles ``METADATA_`` and ``x-METADATA_``), and
+  the VEN adds ``x-METADATA_`` to extension report names when registering them.
+- Report payload parsing understands ``payloadInt`` and ``oadrPayloadResourceStatus`` and keeps
+  ``confidence``, ``accuracy`` and ``oadrDataQuality``. Unparseable values are passed through.
+- A registered ``on_update_report`` handler now always receives every complete report
+  (including ``ven_id``), in addition to the per-rID callbacks.
+- The ``EiOpt`` service is implemented: ``on_create_opt`` / ``on_cancel_opt`` handlers,
+  ``oadrCreatedOpt`` / ``oadrCanceledOpt`` responses.
+- The VTN can initiate messages that are delivered on the VEN's next poll:
+  ``OpenADRServer.request_report``, ``cancel_report``, ``request_reregistration`` and the
+  generic ``queue_message``. The client answers ``oadrCreateReport`` with ``oadrCreatedReport``
+  and handles ``oadrCancelReport`` (``oadrCanceledReport``). New ``on_canceled_report`` and
+  ``on_registered_report`` handlers.
+- Event response callbacks can receive ``response_code``, ``response_description``,
+  ``modification_number`` and ``request_id``; callbacks stay registered until the event is
+  cancelled or completed so that responses to modifications are delivered too.
+- ``OpenADRServer(validate_xml='lenient')`` accepts schema-invalid messages, fires the new
+  ``schema_violation`` hook and continues processing.
+- New awaited hook points ``message_received`` and ``message_sent`` (with ven_id and raw XML),
+  plus ``hooks.call_async``, ``hooks.unregister`` and ``hooks.clear``.
+- The client accepts ``measurement=None`` for extension reports.
+
 openleadr 0.5.34
 ~~~~~~~~~~~~~~~~
 

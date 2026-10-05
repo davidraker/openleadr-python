@@ -260,6 +260,8 @@ class ReportPayload:
     value: float
     confidence: int = None
     accuracy: int = None
+    data_quality: str = None
+    resource_status: dict = None
 
 
 @dataclass
