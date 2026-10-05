@@ -273,21 +273,13 @@ def normalize_dict(ordered_dict):
         # Report payloads contain an r_id and a type-wrapped payload (payloadFloat,
         # payloadInt or oadrPayloadResourceStatus). Unwrap the value, keeping any
         # other payload members (confidence, accuracy, data_quality) intact.
-        elif key == 'report_payload' and isinstance(d[key], dict):
-            report_payload = d[key]
-            if isinstance(report_payload.get('payload_float'), dict) \
-                    and 'value' in report_payload['payload_float']:
-                v = report_payload.pop('payload_float')
-                report_payload['value'] = _coerce_payload_value(v['value'], float)
-            elif isinstance(report_payload.get('payload_int'), dict) \
-                    and 'value' in report_payload['payload_int']:
-                v = report_payload.pop('payload_int')
-                report_payload['value'] = _coerce_payload_value(v['value'], int)
-            elif isinstance(report_payload.get('payload_resource_status'), dict):
-                report_payload['resource_status'] = report_payload.pop('payload_resource_status')
-                report_payload['value'] = None
-            elif 'value' not in report_payload:
-                report_payload['value'] = None
+        elif key == 'report_payload' and isinstance(d[key], (dict, list)):
+            if isinstance(d[key], dict):
+                _normalize_report_payload(d[key])
+            else:
+                for report_payload in d[key]:
+                    if isinstance(report_payload, dict):
+                        _normalize_report_payload(report_payload)
 
         # All values other than 'false' must be interpreted as True for testEvent (rule 006)
         elif key == 'test_event' and not isinstance(d[key], bool):
@@ -312,6 +304,26 @@ def normalize_dict(ordered_dict):
         elif isinstance(d[key], dict) and len(d[key]) == 0:
             d.pop(key)
     return d
+
+
+def _normalize_report_payload(report_payload):
+    """
+    Unwrap the typed payload (payloadFloat, payloadInt or oadrPayloadResourceStatus) of a
+    single oadrReportPayload dict into a 'value' key (in place).
+    """
+    if isinstance(report_payload.get('payload_float'), dict) \
+            and 'value' in report_payload['payload_float']:
+        v = report_payload.pop('payload_float')
+        report_payload['value'] = _coerce_payload_value(v['value'], float)
+    elif isinstance(report_payload.get('payload_int'), dict) \
+            and 'value' in report_payload['payload_int']:
+        v = report_payload.pop('payload_int')
+        report_payload['value'] = _coerce_payload_value(v['value'], int)
+    elif isinstance(report_payload.get('payload_resource_status'), dict):
+        report_payload['resource_status'] = report_payload.pop('payload_resource_status')
+        report_payload['value'] = None
+    elif 'value' not in report_payload:
+        report_payload['value'] = None
 
 
 def _coerce_payload_value(value, target_type):

@@ -262,12 +262,18 @@ class ReportService(VTNService):
         for report in payload.get('reports') or []:
             report['ven_id'] = ven_id
             report_request_id = report.get('report_request_id')
-            intervals = [ri for ri in (report.get('intervals') or [])
-                         if isinstance(ri, dict) and isinstance(ri.get('report_payload'), dict)]
-
             if 'on_update_report' in self.__dict__ or not self.report_callbacks:
                 await utils.await_if_required(self.on_update_report(report))
 
+            # Intervals with several payloads are expanded so each payload is delivered separately
+            flat_intervals = []
+            for ri in report.get('intervals') or []:
+                payloads = ri.get('report_payload') if isinstance(ri, dict) else None
+                if isinstance(payloads, dict):
+                    flat_intervals.append(ri)
+                elif isinstance(payloads, list):
+                    flat_intervals.extend({**ri, 'report_payload': p} for p in payloads if isinstance(p, dict))
+            intervals = flat_intervals
             for r_id, values in utils.group_by(intervals, 'report_payload.r_id').items():
                 # Find the callback that was registered.
                 if (report_request_id, r_id) in self.report_callbacks:
