@@ -39,6 +39,44 @@ def generate_id(*args, **kwargs):
     return str(uuid.uuid4())
 
 
+METADATA_PREFIXES = ('METADATA_', 'x-METADATA_')
+
+
+def is_metadata_report_name(report_name):
+    """
+    Whether the given reportName designates a METADATA report (standard or x- extension).
+    """
+    return isinstance(report_name, str) and report_name.startswith(METADATA_PREFIXES)
+
+
+def strip_metadata_prefix(report_name):
+    """
+    Return the base report name for a (possibly) METADATA-prefixed reportName.
+    Handles the standard 'METADATA_' prefix as well as the 'x-METADATA_' prefix
+    that is used for extension report names (e.g. 'x-METADATA_x-AHRI_STATUS').
+    Names without a prefix are returned unchanged.
+    """
+    if not isinstance(report_name, str):
+        return report_name
+    for prefix in METADATA_PREFIXES:
+        if report_name.startswith(prefix):
+            return report_name[len(prefix):]
+    return report_name
+
+
+def metadata_report_name(report_name):
+    """
+    Return the METADATA reportName for the given base report name. Extension
+    report names (starting with 'x-') get the 'x-METADATA_' prefix so that the
+    resulting name is still a valid EiExtensionToken according to the schema.
+    """
+    if is_metadata_report_name(report_name):
+        return report_name
+    if report_name.startswith('x-'):
+        return 'x-METADATA_' + report_name
+    return 'METADATA_' + report_name
+
+
 def flatten_xml(message):
     """
     Flatten the entire XML structure.
@@ -232,14 +270,24 @@ def normalize_dict(ordered_dict):
                         and d[key]['payload_int'] is not None:
                     d[key] = int(d[key]['payload_int']['value'])
 
-        # Report payloads contain an r_id and a type-wrapped payload_float
-        elif key == 'report_payload':
-            if 'payload_float' in d[key] and 'value' in d[key]['payload_float']:
-                v = d[key].pop('payload_float')
-                d[key]['value'] = float(v['value'])
-            elif 'payload_int' in d[key] and 'value' in d[key]['payload_int']:
-                v = d[key].pop('payload_float')
-                d[key]['value'] = int(v['value'])
+        # Report payloads contain an r_id and a type-wrapped payload (payloadFloat,
+        # payloadInt or oadrPayloadResourceStatus). Unwrap the value, keeping any
+        # other payload members (confidence, accuracy, data_quality) intact.
+        elif key == 'report_payload' and isinstance(d[key], dict):
+            report_payload = d[key]
+            if isinstance(report_payload.get('payload_float'), dict) \
+                    and 'value' in report_payload['payload_float']:
+                v = report_payload.pop('payload_float')
+                report_payload['value'] = _coerce_payload_value(v['value'], float)
+            elif isinstance(report_payload.get('payload_int'), dict) \
+                    and 'value' in report_payload['payload_int']:
+                v = report_payload.pop('payload_int')
+                report_payload['value'] = _coerce_payload_value(v['value'], int)
+            elif isinstance(report_payload.get('payload_resource_status'), dict):
+                report_payload['resource_status'] = report_payload.pop('payload_resource_status')
+                report_payload['value'] = None
+            elif 'value' not in report_payload:
+                report_payload['value'] = None
 
         # All values other than 'false' must be interpreted as True for testEvent (rule 006)
         elif key == 'test_event' and not isinstance(d[key], bool):
@@ -264,6 +312,22 @@ def normalize_dict(ordered_dict):
         elif isinstance(d[key], dict) and len(d[key]) == 0:
             d.pop(key)
     return d
+
+
+def _coerce_payload_value(value, target_type):
+    """
+    Convert a parsed payload value to the requested numeric type. Values that
+    cannot be converted (e.g. text sent by a non-conforming VEN in lenient mode)
+    are returned unchanged so that they can still be inspected and stored.
+    """
+    if value is None:
+        return None
+    try:
+        return target_type(value)
+    except (TypeError, ValueError):
+        logger.warning(f"Could not convert report payload value {value!r} to {target_type.__name__}; "
+                       "passing it through unchanged.")
+        return value
 
 
 def parse_datetime(value):
