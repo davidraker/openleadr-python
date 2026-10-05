@@ -16,7 +16,7 @@
 
 from aiohttp import web
 from openleadr.service import EventService, PollService, RegistrationService, ReportService, \
-                              VTNService
+                              OptService, VTNService
 from openleadr.messaging import create_message
 from openleadr import objects, enums, utils
 from functools import partial
@@ -36,8 +36,13 @@ class OpenADRServer:
             'on_register_report': 'report_service',
             'on_create_report': 'report_service',
             'on_created_report': 'report_service',
+            'on_canceled_report': 'report_service',
+            'on_registered_report': 'report_service',
             'on_request_report': 'report_service',
             'on_update_report': 'report_service',
+
+            'on_create_opt': 'opt_service',
+            'on_cancel_opt': 'opt_service',
 
             'on_poll': 'poll_service',
 
@@ -49,7 +54,8 @@ class OpenADRServer:
                  show_fingerprint=True, http_port=8080, http_host='127.0.0.1', http_cert=None,
                  http_key=None, http_key_passphrase=None, http_path_prefix='/OpenADR2/Simple/2.0b',
                  requested_poll_freq=timedelta(seconds=10), http_ca_file=None, ven_lookup=None,
-                 verify_message_signatures=True, show_server_cert_domain=True):
+                 verify_message_signatures=True, show_server_cert_domain=True,
+                 validate_xml='strict'):
         """
         Create a new OpenADR VTN (Server).
 
@@ -75,6 +81,10 @@ class OpenADRServer:
         :param ven_lookup: A callback that takes a ven_id and returns a dict containing the
                            ven_id, ven_name, fingerprint and registration_id.
         :param verify_message_signatures: Whether to verify message signatures.
+        :param str validate_xml: 'strict' (default) rejects incoming messages that do not
+                                 validate against the OpenADR XML schema with an HTTP 400.
+                                 'lenient' logs the violation, fires the 'schema_violation'
+                                 hook and processes the message anyway (useful for test tools).
         """
         # Set up the message queues
 
@@ -84,11 +94,16 @@ class OpenADRServer:
         # Globally enable or disable the verification of message
         # signatures. Only used in combination with TLS.
         VTNService.verify_message_signatures = verify_message_signatures
+        if validate_xml not in ('strict', 'lenient'):
+            raise ValueError("validate_xml must be 'strict' or 'lenient', "
+                             f"you provided '{validate_xml}'.")
+        VTNService.validate_xml_mode = validate_xml
 
         # Create the separate OpenADR services
         self.services['event_service'] = EventService(vtn_id)
         self.services['report_service'] = ReportService(vtn_id)
         self.services['poll_service'] = PollService(vtn_id)
+        self.services['opt_service'] = OptService(vtn_id)
         self.services['registration_service'] = RegistrationService(vtn_id, poll_freq=requested_poll_freq)
 
         # Register the other services with the poll service
@@ -337,6 +352,87 @@ class OpenADRServer:
         utils.increment_event_modification_number(event)
         self.events_updated[ven_id] = True
 
+    def queue_message(self, ven_id, message_type, payload):
+        """
+        Queue an arbitrary VTN-initiated message for delivery on the VEN's next oadrPoll.
+        """
+        if self.services['poll_service'].polling_method == 'external':
+            logger.error("You cannot use queue_message after you assign your own on_poll handler.")
+            return
+        self.services['poll_service'].queue_message(ven_id, message_type, payload)
+
+    def request_report(self, ven_id, report_specifier_id, r_ids=None, granularity=None,
+                       report_back_duration=None, report_interval=None, callback=None,
+                       reading_types=None):
+        """
+        Ask a VEN to deliver one of its registered reports by queueing an oadrCreateReport
+        message for the VEN's next poll. The VEN confirms with oadrCreatedReport and then
+        delivers oadrUpdateReport messages, which are dispatched to the given callback (as
+        (datetime, value) tuples per r_id) and to the on_update_report handler.
+
+        :param str ven_id: The VEN that registered the report.
+        :param str report_specifier_id: The reportSpecifierID of the registered (METADATA) report.
+        :param list r_ids: The rIDs to request; defaults to all rIDs of the registered report.
+        :param timedelta granularity: Sampling interval; defaults to the smallest offered min_period.
+        :param timedelta report_back_duration: How often the VEN should send the collected data;
+                                               defaults to the granularity.
+        :param dict report_interval: Optional {'dtstart': datetime, 'duration': timedelta} limiting
+                                     the period covered by the report (e.g. for a one-shot report).
+        :param callable callback: Optional callback(values) receiving a list of (datetime, value).
+        :param dict reading_types: Optional {r_id: reading_type} overrides.
+        :returns: The generated report_request_id.
+        """
+        registered = utils.find_by(self.registered_reports.get(ven_id, []),
+                                   'report_specifier_id', report_specifier_id)
+        descriptions = (registered or {}).get('report_descriptions', []) or []
+        if r_ids is None:
+            r_ids = [rd['r_id'] for rd in descriptions]
+            if not r_ids:
+                raise ValueError(f"VEN {ven_id} has not registered a report with "
+                                 f"report_specifier_id '{report_specifier_id}'; please provide r_ids.")
+        if granularity is None:
+            min_periods = [rd.get('sampling_rate', {}).get('min_period') for rd in descriptions
+                           if rd.get('r_id') in r_ids and rd.get('sampling_rate')]
+            min_periods = [mp for mp in min_periods if isinstance(mp, timedelta)]
+            granularity = min(min_periods) if min_periods else timedelta(0)
+        if report_back_duration is None:
+            report_back_duration = granularity
+
+        report_request_id = utils.generate_id()
+        specifier_payloads = []
+        for r_id in r_ids:
+            description = utils.find_by(descriptions, 'r_id', r_id) or {}
+            reading_type = (reading_types or {}).get(r_id) or description.get('reading_type') \
+                or enums.READING_TYPE.DIRECT_READ
+            specifier_payloads.append(objects.SpecifierPayload(r_id=r_id, reading_type=reading_type))
+        report_specifier = objects.ReportSpecifier(report_specifier_id=report_specifier_id,
+                                                   granularity=granularity,
+                                                   report_back_duration=report_back_duration,
+                                                   report_interval=report_interval,
+                                                   specifier_payloads=specifier_payloads)
+        report_request = objects.ReportRequest(report_request_id=report_request_id,
+                                               report_specifier=report_specifier)
+        self.services['report_service'].add_report_request(ven_id, report_request, callback)
+        self.queue_message(ven_id, 'oadrCreateReport', {'report_requests': [report_request],
+                                                        'ven_id': ven_id})
+        return report_request_id
+
+    def cancel_report(self, ven_id, report_request_id, report_to_follow=False):
+        """
+        Ask a VEN to stop delivering a previously requested report by queueing an
+        oadrCancelReport message. The VEN confirms with oadrCanceledReport, after which the
+        request and its callbacks are forgotten (see ReportService.canceled_report).
+        """
+        self.queue_message(ven_id, 'oadrCancelReport', {'report_request_id': report_request_id,
+                                                        'report_to_follow': report_to_follow,
+                                                        'ven_id': ven_id})
+
+    def request_reregistration(self, ven_id):
+        """
+        Ask a VEN to re-register by queueing an oadrRequestReregistration message.
+        """
+        self.queue_message(ven_id, 'oadrRequestReregistration', {'ven_id': ven_id})
+
     def add_handler(self, name, func):
         """
         Add a handler to the OpenADRServer.
@@ -362,6 +458,22 @@ class OpenADRServer:
     @property
     def registered_reports(self):
         return self.services['report_service'].registered_reports
+
+    @property
+    def requested_reports(self):
+        return self.services['report_service'].requested_reports
+
+    @property
+    def report_callbacks(self):
+        return self.services['report_service'].report_callbacks
+
+    @property
+    def pending_messages(self):
+        return self.services['poll_service'].pending_messages
+
+    @property
+    def opts(self):
+        return self.services['opt_service'].opts
 
     @property
     def events(self):

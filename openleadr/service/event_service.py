@@ -16,9 +16,31 @@
 
 from . import service, handler, VTNService
 import asyncio
+import inspect
 from openleadr import utils, errors, enums
 import logging
 logger = logging.getLogger('openleadr')
+
+
+async def _call_event_response_callback(callback, ven_id, event_id, opt_type, event_response):
+    """
+    Call an event response callback with ven_id, event_id and opt_type. If the callback
+    accepts them (explicitly or via **kwargs), the response_code, response_description,
+    modification_number and request_id from the VEN's eventResponse are passed as well.
+    """
+    kwargs = {'ven_id': ven_id, 'event_id': event_id, 'opt_type': opt_type}
+    try:
+        params = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    for extra in ('response_code', 'response_description', 'modification_number', 'request_id'):
+        if accepts_var_kwargs or extra in params:
+            kwargs[extra] = event_response.get(extra)
+    result = callback(**kwargs)
+    if asyncio.iscoroutine(result):
+        result = await result
+    return result
 
 
 @service('EiEvent')
@@ -90,11 +112,11 @@ class EventService(VTNService):
         """
         ven_id = payload['ven_id']
         if self.polling_method == 'internal':
-            for event_response in payload['event_responses']:
+            for event_response in payload.get('event_responses') or []:
                 event_id = event_response['event_id']
-                modification_number = event_response['modification_number']
-                opt_type = event_response['opt_type']
-                event = utils.find_by(self.events[ven_id],
+                modification_number = event_response.get('modification_number')
+                opt_type = event_response.get('opt_type')
+                event = utils.find_by(self.events.get(ven_id, []),
                                       'event_descriptor.event_id', event_id,
                                       'event_descriptor.modification_number', modification_number)
                 if not event:
@@ -104,11 +126,15 @@ class EventService(VTNService):
                                        f"""{modification_number} that does not exist.""")
                         raise errors.InvalidIdError
                 # Remove the event from the events list if the cancellation is confirmed.
-                if utils.getmember(event, 'event_descriptor.event_status') == enums.EVENT_STATUS.CANCELLED:
+                if event and utils.getmember(event, 'event_descriptor.event_status') == enums.EVENT_STATUS.CANCELLED:
                     utils.pop_by(self.events[ven_id], 'event_descriptor.event_id', event_id)
-                if event_response['event_id'] in self.event_callbacks:
-                    event, callback = self.event_callbacks.pop(event_id)
+                    self.event_opt_types.pop(event_id, None)
+                else:
+                    self.event_opt_types[event_id] = opt_type
+                if event_id in self.event_callbacks:
+                    callback_event, callback = self.event_callbacks[event_id]
                     if isinstance(callback, asyncio.Future):
+                        self.event_callbacks.pop(event_id)
                         if callback.done():
                             logger.warning(f"Got a second response '{opt_type}' from ven '{ven_id}' "
                                            f"to event '{event_id}', which we cannot use because the "
@@ -117,16 +143,16 @@ class EventService(VTNService):
                         else:
                             callback.set_result(opt_type)
                     else:
-                        result = callback(ven_id=ven_id, event_id=event_id, opt_type=opt_type)
-                        if asyncio.iscoroutine(result):
-                            result = await result
+                        # Keep the callback registered while the event is alive, so that
+                        # responses to modifications (e.g. cancellations) are also delivered.
+                        if not event or utils.getmember(event, 'event_descriptor.event_status') == enums.EVENT_STATUS.CANCELLED:
+                            self.event_callbacks.pop(event_id)
+                        await _call_event_response_callback(callback, ven_id, event_id, opt_type, event_response)
         else:
-            for event_response in payload['event_responses']:
+            for event_response in payload.get('event_responses') or []:
                 event_id = event_response['event_id']
-                opt_type = event_response['opt_type']
-                result = await utils.await_if_required(self.on_created_event(ven_id=ven_id,
-                                                                             event_id=event_id,
-                                                                             opt_type=opt_type))
+                opt_type = event_response.get('opt_type')
+                await _call_event_response_callback(self.on_created_event, ven_id, event_id, opt_type, event_response)
         return 'oadrResponse', {}
 
     def on_created_event(self, ven_id, event_id, opt_type):

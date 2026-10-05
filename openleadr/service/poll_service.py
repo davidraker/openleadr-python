@@ -17,6 +17,7 @@
 from openleadr.service import service, handler, VTNService
 from openleadr import objects
 import asyncio
+from collections import deque
 from dataclasses import asdict
 import logging
 logger = logging.getLogger('openleadr')
@@ -107,8 +108,21 @@ class PollService(VTNService):
         self.polling_method = polling_method
         self.events_updated = {}
         self.report_requests = {}
+        self.pending_messages = {}   # ven_id -> deque of (message_type, payload) to deliver on poll
         self.event_service = event_service
         self.report_service = report_service
+
+    def queue_message(self, ven_id, message_type, payload):
+        """
+        Queue an arbitrary VTN-initiated message (e.g. oadrCreateReport, oadrCancelReport,
+        oadrRequestReregistration) for delivery in response to the VEN's next oadrPoll.
+        """
+        if ven_id not in self.pending_messages:
+            self.pending_messages[ven_id] = deque()
+        self.pending_messages[ven_id].append((message_type, payload))
+
+    def has_pending_messages(self, ven_id):
+        return bool(self.pending_messages.get(ven_id))
 
     @handler('oadrPoll')
     async def poll(self, payload):
@@ -118,6 +132,9 @@ class PollService(VTNService):
         """
         if self.polling_method == 'external':
             result = self.on_poll(ven_id=payload['ven_id'])
+        elif self.pending_messages.get(payload['ven_id']):
+            # Deliver explicitly queued VTN-initiated messages first
+            result = self.pending_messages[payload['ven_id']].popleft()
         elif self.events_updated.get(payload['ven_id']):
             # Send a oadrDistributeEvent whenever the events were updated
             result = await self.event_service.request_event({'ven_id': payload['ven_id']})

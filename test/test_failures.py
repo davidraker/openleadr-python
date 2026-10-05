@@ -223,8 +223,9 @@ def test_server_add_unknown_handler(caplog):
         server.add_handler('unknown_name', print)
     assert str(err.value) == ("Unknown handler 'unknown_name'. Correct handler names are: "
                               "'on_created_event', 'on_request_event', 'on_register_report', "
-                              "'on_create_report', 'on_created_report', 'on_request_report', "
-                              "'on_update_report', 'on_poll', 'on_query_registration', "
+                              "'on_create_report', 'on_created_report', 'on_canceled_report', "
+                              "'on_registered_report', 'on_request_report', 'on_update_report', "
+                              "'on_create_opt', 'on_cancel_opt', 'on_poll', 'on_query_registration', "
                               "'on_create_party_registration', 'on_cancel_party_registration'.")
 
 

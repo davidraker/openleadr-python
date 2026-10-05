@@ -65,10 +65,11 @@ class ReportService(VTNService):
 
     def __init__(self, vtn_id):
         super().__init__(vtn_id)
-        self.report_callbacks = {}
-        self.registered_reports = {}
-        self.requested_reports = {}
-        self.created_reports = {}
+        self.report_callbacks = {}      # (report_request_id, r_id) -> callback
+        self.registered_reports = {}    # ven_id -> list of METADATA reports (with the base report_name)
+        self.requested_reports = {}     # ven_id -> list of objects.ReportRequest that we requested
+        self.created_reports = {}       # ven_id -> list of report_request_ids the VEN confirmed
+        self.canceled_reports = {}      # ven_id -> list of report_request_ids the VEN confirmed cancelled
 
     @handler('oadrRegisterReport')
     async def register_report(self, payload):
@@ -88,49 +89,51 @@ class ReportService(VTNService):
             # If the client does not send any reports, reply with an empty oadrRegisteredReport message.
             return 'oadrRegisteredReport', {'report_requests': []}
 
+        ven_id = payload.get('ven_id')
+        if ven_id not in self.registered_reports:
+            self.registered_reports[ven_id] = []
+
         for report in payload['reports']:
-            if payload['ven_id'] not in self.registered_reports:
-                self.registered_reports[payload['ven_id']] = []
-
+            # Store the registered (METADATA) report under its base report name. Any previous
+            # registration of the same report_specifier_id is replaced.
+            base_name = utils.strip_metadata_prefix(report['report_name'])
             report_copy = report.copy()
-            report_copy['report_name'] = report_copy['report_name'][9:]
-            self.registered_reports[payload['ven_id']].append(report_copy)
+            report_copy['report_name'] = base_name
+            report_copy['ven_id'] = ven_id
+            utils.pop_by(self.registered_reports[ven_id],
+                         'report_specifier_id', report.get('report_specifier_id'))
+            self.registered_reports[ven_id].append(report_copy)
 
-            if report['report_name'] == 'METADATA_TELEMETRY_STATUS':
-                if mode == 'compact':
-                    results = [self.on_register_report(ven_id=payload['ven_id'],
-                                                       resource_id=rd.get('report_data_source', {}).get('resource_id'),
-                                                       measurement='Status',
-                                                       unit=None,
-                                                       scale=None,
-                                                       min_sampling_interval=rd['sampling_rate']['min_period'],
-                                                       max_sampling_interval=rd['sampling_rate']['max_period'])
-                               for rd in report['report_descriptions']]
-                    results = await utils.gather_if_required(results)
-                elif mode == 'full':
-                    results = await utils.await_if_required(self.on_register_report(report))
-            elif report['report_name'] == 'METADATA_TELEMETRY_USAGE':
-                if mode == 'compact':
-                    results = [self.on_register_report(ven_id=payload['ven_id'],
-                                                       resource_id=rd.get('report_data_source', {}).get('resource_id'),
-                                                       measurement=rd['measurement']['description'],
-                                                       unit=rd['measurement']['unit'],
-                                                       scale=rd['measurement']['scale'],
-                                                       min_sampling_interval=rd['sampling_rate']['min_period'],
-                                                       max_sampling_interval=rd['sampling_rate']['max_period'])
-                               for rd in report['report_descriptions']]
-                    results = await utils.gather_if_required(results)
-                elif mode == 'full':
-                    results = await utils.await_if_required(self.on_register_report(report))
-            elif report['report_name'] in ('METADATA_HISTORY_USAGE', 'METADATA_HISTORY_GREENBUTTON'):
+            if base_name in ('HISTORY_USAGE', 'HISTORY_GREENBUTTON'):
+                # History reports are requested on demand (see OpenADRServer.request_report)
                 report_requests.append(None)
                 continue
+
+            # Make the ven_id available to full-mode handlers
+            report = dict(report)
+            report['ven_id'] = ven_id
+
+            if mode == 'compact':
+                results = []
+                for rd in report.get('report_descriptions', []):
+                    measurement = rd.get('measurement') or {}
+                    if base_name == 'TELEMETRY_STATUS' and not measurement:
+                        measurement_name, unit, scale = 'Status', None, None
+                    else:
+                        measurement_name = measurement.get('description') or measurement.get('name')
+                        unit = measurement.get('unit')
+                        scale = measurement.get('scale')
+                    sampling_rate = rd.get('sampling_rate') or {}
+                    results.append(self.on_register_report(ven_id=ven_id,
+                                                           resource_id=(rd.get('report_data_source') or {}).get('resource_id'),
+                                                           measurement=measurement_name,
+                                                           unit=unit,
+                                                           scale=scale,
+                                                           min_sampling_interval=sampling_rate.get('min_period'),
+                                                           max_sampling_interval=sampling_rate.get('max_period')))
+                results = await utils.gather_if_required(results)
             else:
-                logger.warning("Reports other than TELEMETRY_USAGE, TELEMETRY_STATUS, "
-                               "HISTORY_USAGE and HISTORY_GREENBUTTON are not yet supported. "
-                               f"Skipping report with name {report['report_name']}.")
-                report_requests.append(None)
-                continue
+                results = await utils.await_if_required(self.on_register_report(report))
 
             # Perform some rudimentary checks on the returned type
             if results is not None:
@@ -179,14 +182,16 @@ class ReportService(VTNService):
             report_request_id = utils.generate_id()
             specifier_payloads = []
             for rrq in report_request:
+                if rrq is None:
+                    continue
                 if len(rrq) == 3:
                     r_id, callback, sampling_interval = rrq
                     report_interval = sampling_interval
                 elif len(rrq) == 4:
                     r_id, callback, sampling_interval, report_interval = rrq
 
-                report_description = utils.find_by(orig_report['report_descriptions'], 'r_id', r_id)
-                reading_type = report_description['reading_type']
+                report_description = utils.find_by(orig_report['report_descriptions'], 'r_id', r_id) or {}
+                reading_type = report_description.get('reading_type', 'Direct Read')
                 specifier_payloads.append(objects.SpecifierPayload(r_id=r_id,
                                                                    reading_type=reading_type))
                 # Append the callback to our list of known callbacks
@@ -207,7 +212,7 @@ class ReportService(VTNService):
         response_payload = {'report_requests': oadr_report_requests}
 
         # Store the requested reports
-        self.requested_reports[payload['ven_id']] = oadr_report_requests
+        self.requested_reports.setdefault(ven_id, []).extend(oadr_report_requests)
         return response_type, response_payload
 
     async def on_register_report(self, payload):
@@ -223,27 +228,53 @@ class ReportService(VTNService):
                        "(callback, sampling_interval, reporting_interval).")
         return None
 
+    def add_report_request(self, ven_id, report_request, callback=None):
+        """
+        Register a VTN-initiated report request so that incoming oadrUpdateReports can be
+        matched to it. Used by OpenADRServer.request_report.
+        """
+        self.requested_reports.setdefault(ven_id, []).append(report_request)
+        if callback is not None:
+            for specifier_payload in report_request.report_specifier.specifier_payloads:
+                r_id = utils.getmember(specifier_payload, 'r_id')
+                self.report_callbacks[(report_request.report_request_id, r_id)] = callback
+
+    def remove_report_request(self, ven_id, report_request_id):
+        """
+        Forget a report request (and its callbacks), e.g. after it was cancelled.
+        """
+        if ven_id in self.requested_reports:
+            utils.pop_by(self.requested_reports[ven_id], 'report_request_id', report_request_id)
+        for key in [key for key in self.report_callbacks if key[0] == report_request_id]:
+            self.report_callbacks.pop(key)
+
     @handler('oadrUpdateReport')
     async def update_report(self, payload):
         """
         Handle a report that we received from the VEN.
+
+        If an 'on_update_report' handler was registered, it receives every complete report
+        (including the ven_id, report_request_id, report_specifier_id, report_name and the
+        intervals). Additionally, callbacks that were registered per (report_request_id, r_id)
+        receive a list of (datetime, value) tuples.
         """
-        for report in payload['reports']:
-            report_request_id = report['report_request_id']
-            if not self.report_callbacks:
-                result = self.on_update_report(report)
-                if iscoroutine(result):
-                    result = await result
-                continue
-            for r_id, values in utils.group_by(report['intervals'], 'report_payload.r_id').items():
+        ven_id = payload.get('ven_id')
+        for report in payload.get('reports') or []:
+            report['ven_id'] = ven_id
+            report_request_id = report.get('report_request_id')
+            intervals = [ri for ri in (report.get('intervals') or [])
+                         if isinstance(ri, dict) and isinstance(ri.get('report_payload'), dict)]
+
+            if 'on_update_report' in self.__dict__ or not self.report_callbacks:
+                await utils.await_if_required(self.on_update_report(report))
+
+            for r_id, values in utils.group_by(intervals, 'report_payload.r_id').items():
                 # Find the callback that was registered.
                 if (report_request_id, r_id) in self.report_callbacks:
                     # Collect the values
-                    values = [(ri['dtstart'], ri['report_payload']['value']) for ri in values]
+                    values = [(ri.get('dtstart'), ri['report_payload'].get('value')) for ri in values]
                     # Call the callback function to deliver the values
-                    result = self.report_callbacks[(report_request_id, r_id)](values)
-                    if iscoroutine(result):
-                        result = await result
+                    await utils.await_if_required(self.report_callbacks[(report_request_id, r_id)](values))
 
         response_type = 'oadrUpdatedReport'
         response_payload = {}
@@ -265,36 +296,56 @@ class ReportService(VTNService):
         """
         Handle the confirmation that a report was created.
         """
-        if not hasattr(self, 'on_created_report'):
-            logger.info(f"""VEN {payload['ven_id']} created reports with reportRequestIDs """
-                        f"""'{"', '".join([r['request_id'] for r in payload['pending_reports']])}'.""")
-        else:
-            await utils.await_if_required(self.on_created_report(payload))
+        ven_id = payload.get('ven_id')
+        if ven_id not in self.created_reports:
+            self.created_reports[ven_id] = []
+
+        for pending_report in payload.get('pending_reports') or []:
+            report_request_id = pending_report.get('report_request_id')
+            if report_request_id is not None and report_request_id not in self.created_reports[ven_id]:
+                self.created_reports[ven_id].append(report_request_id)
+
+        # Check if all requested reports were created
+        for requested_report in self.requested_reports.get(ven_id, []):
+            if requested_report.report_request_id not in self.created_reports[ven_id]:
+                logger.warning(f"The requested report with id {requested_report.report_request_id} "
+                               "was not created by the VEN. You may want to contact the VEN to "
+                               "determine the problem. The requested reports was: \n"
+                               f"{requested_report}")
+        await utils.await_if_required(self.on_created_report(payload))
 
     async def on_created_report(self, payload):
         """
-        Implementation of the on_created_report handler, may be overwritten by the user.
+        Placeholder for the on_created_report handler, may be overwritten by the user.
         """
-        ven_id = payload['ven_id']
-        if payload['ven_id'] not in self.created_reports:
-            self.created_reports[ven_id] = []
+        logger.info(f"""VEN {payload.get('ven_id')} created reports with reportRequestIDs """
+                    f"""'{"', '".join([str(r.get('report_request_id')) for r in payload.get('pending_reports') or []])}'.""")
 
-        if payload.get('pending_reports'):
-            for pending_report in payload.get('pending_reports', []):
-                self.created_reports[ven_id].append(pending_report['report_request_id'])
+    @handler('oadrCanceledReport')
+    async def canceled_report(self, payload):
+        """
+        Handle the confirmation that a report was cancelled (in response to our oadrCancelReport).
+        The payload contains the list of reports that are still pending at the VEN.
+        """
+        ven_id = payload.get('ven_id')
+        still_pending = [p.get('report_request_id') for p in payload.get('pending_reports') or []]
+        for requested_report in list(self.requested_reports.get(ven_id, [])):
+            if requested_report.report_request_id not in still_pending:
+                self.canceled_reports.setdefault(ven_id, []).append(requested_report.report_request_id)
+                self.remove_report_request(ven_id, requested_report.report_request_id)
+        await utils.await_if_required(self.on_canceled_report(payload))
 
-        # Check if all requested reports were created
-        for requested_report in self.requested_reports[ven_id]:
-            if requested_report.report_request_id not in self.created_reports[ven_id]:
-                logger.warning(f"The requested report with id {requested_report.report_request_id} "
-                               "was not created by the VEN. Yoy may want to contact the VEN to "
-                               "determine the problem. The requested reports was: \n"
-                               f"{requested_report}")
+    async def on_canceled_report(self, payload):
+        """
+        Placeholder for the on_canceled_report handler, may be overwritten by the user.
+        """
+        logger.info(f"VEN {payload.get('ven_id')} confirmed the report cancellation; still pending: "
+                    f"{[p.get('report_request_id') for p in payload.get('pending_reports') or []]}")
 
     @handler('oadrRegisteredReport')
     async def registered_report(self, payload):
-        if not hasattr(self, 'on_registered_report'):
-            logger.info(f"VEN {payload['ven_id']} indicated that it has registered "
+        if 'on_registered_report' not in self.__dict__:
+            logger.info(f"VEN {payload.get('ven_id')} indicated that it has registered "
                         "your VTN-provided reports, but you are not handling that yet.")
         else:
             await utils.await_if_required(self.on_registered_report(payload))
