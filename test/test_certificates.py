@@ -9,7 +9,10 @@ from functools import partial
 from openleadr import OpenADRServer, OpenADRClient, enable_default_logging
 from openleadr.utils import certificate_fingerprint
 from openleadr import errors
-from async_timeout import timeout
+try:
+    from async_timeout import timeout
+except ImportError:          # Python 3.11+: aiohttp no longer depends on async_timeout
+    from asyncio import timeout
 
 enable_default_logging()
 

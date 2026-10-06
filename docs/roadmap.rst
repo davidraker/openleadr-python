@@ -52,6 +52,8 @@ Unreleased. Extensions made to support the AHRI 1380 VTN test tool:
 - New awaited hook points ``message_received`` and ``message_sent`` (with ven_id and raw XML),
   plus ``hooks.call_async``, ``hooks.unregister`` and ``hooks.clear``.
 - The client accepts ``measurement=None`` for extension reports.
+- The ``signxml`` requirement is relaxed to ``>=3.2.1,<6`` so that current lxml wheels can be used on
+  Python 3.13 (``signxml==3.2.1`` forced ``lxml<5``, which has to be compiled from source there).
 
 openleadr 0.5.34
 ~~~~~~~~~~~~~~~~
