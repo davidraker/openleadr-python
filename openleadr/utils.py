@@ -481,22 +481,49 @@ def certificate_fingerprint(certificate_str):
 
 
 def certificate_domain(cert):
+    """
+    The names a certificate is valid for: the Subject Alternative Names (DNS names and IP
+    addresses) when present, otherwise the Common Name.
+    """
     from cryptography import x509
     from cryptography.hazmat.backends import default_backend
 
-
-    if os.path.exists(cert):
-        with open(cert) as file:
+    if isinstance(cert, str) and os.path.exists(cert):
+        with open(cert, 'rb') as file:
             cert = file.read()
-    elif cert.startswith(b"-----BEGIN CERTIFICATE-----"):
-        pass
-    else:
+    cert = ensure_bytes(cert)
+    if not cert.lstrip().startswith(b"-----BEGIN CERTIFICATE-----"):
         raise ValueError("Could not read certificate when attempting "
                          "to determine the domain for it. Certificate "
                          "should be a file or a PEM-encoded string.")
     parsed_certificate = x509.load_pem_x509_certificate(cert, default_backend())
-    domains = parsed_certificate.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
-    return ", ".join([domain.value for domain in domains])
+    names = []
+    try:
+        san = parsed_certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        names.extend(san.get_values_for_type(x509.DNSName))
+        names.extend(str(ip) for ip in san.get_values_for_type(x509.IPAddress))
+    except x509.ExtensionNotFound:
+        pass
+    if not names:
+        names = [attr.value for attr in
+                 parsed_certificate.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)]
+    return ", ".join(names)
+
+
+def normalize_signature_mode(value):
+    """
+    Map a signature-verification setting to 'none' | 'optional' | 'required'.
+    Booleans are accepted for backwards compatibility (True = 'required', False = 'none').
+    """
+    if value is True:
+        return 'required'
+    if value is False or value is None:
+        return 'none'
+    value = str(value).lower()
+    if value not in ('none', 'optional', 'required'):
+        raise ValueError("verify_message_signatures must be True, False, 'none', 'optional' or "
+                         f"'required'; you provided {value!r}.")
+    return value
 
 
 def extract_pem_cert(tree):
