@@ -61,8 +61,9 @@ Unreleased. Extensions made to support the AHRI 1380 VTN test tool:
 - ``verify_message_signatures`` accepts ``'none'`` / ``'optional'`` / ``'required'`` (booleans still
   work). A missing signature under ``'required'`` is answered with an OpenADR 463 instead of an HTTP
   500; ``'optional'`` verifies a signature when present. ``messaging.message_is_signed`` is new.
-- ``OpenADRServer(verify_fingerprints=False)`` accepts any trusted client certificate for any venID
-  (the application records fingerprints itself); the default behaviour is unchanged.
+- ``OpenADRServer(verify_fingerprints=False)`` does not bind venIDs to client certificates (any
+  trusted certificate, or none when the SSL context does not request one, is accepted for any
+  venID; the application records fingerprints itself); the default behaviour is unchanged.
 - Incoming XML is parsed with ``resolve_entities=False``, ``no_network=True``, ``load_dtd=False`` and
   ``huge_tree=False`` (``messaging.SAFE_XML_PARSER``), also in the lenient re-parse path.
 - ``utils.certificate_domain`` reports Subject Alternative Names (DNS and IP) before the CN;

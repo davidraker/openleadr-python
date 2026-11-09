@@ -93,8 +93,9 @@ class OpenADRServer:
         :param bool verify_fingerprints: On TLS connections, require that the client certificate
                                          fingerprint matches the fingerprint that ven_lookup /
                                          fingerprint_lookup returns for the venID (default True).
-                                         False still requires a client certificate at the TLS
-                                         layer but accepts any trusted certificate for any venID.
+                                         False does not bind venIDs to certificates at all (any
+                                         trusted certificate, or none if the SSL context does not
+                                         request one, is accepted for any venID).
         :param str validate_xml: 'strict' (default) rejects incoming messages that do not
                                  validate against the OpenADR XML schema with an HTTP 400.
                                  'lenient' logs the violation, fires the 'schema_violation'

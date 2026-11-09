@@ -335,3 +335,24 @@ async def test_wrong_content_type_is_a_400(pki):
                 assert "application/xml" in await resp.text()
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_server_only_tls_serves_polls_when_fingerprints_are_not_verified(pki):
+    """A VTN that does not request client certificates (verify_fingerprints=False) must answer polls."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(pki["vtn_cert"], pki["vtn_key"])
+    port = free_port()
+    registry = Registry()
+    server = OpenADRServer(vtn_id="vtn", http_host="127.0.0.1", http_port=port, ssl_context=ctx,
+                           ven_lookup=registry.ven_lookup, show_fingerprint=False, verify_message_signatures="none",
+                           verify_fingerprints=False)
+    server.add_handler("on_create_party_registration", registry.on_create_party_registration)
+    await server.run_async()
+    try:
+        url = f"https://127.0.0.1:{port}/OpenADR2/Simple/2.0b"
+        ven_id = await register(url, pki, cert=None)
+        status, body = await post(url, "OadrPoll", client_context(pki, cert=None), poll_message(ven_id))
+        assert status == 200 and parse_message(body)[1]["response"]["response_code"] == 200
+    finally:
+        await server.stop()

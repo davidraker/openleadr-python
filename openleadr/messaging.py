@@ -187,15 +187,15 @@ async def authenticate_message(request, message_tree, message_payload,
     verify_message_signature = utils.normalize_signature_mode(verify_message_signature)
     if request.secure and 'ven_id' in message_payload:
         connection_fingerprint = utils.get_cert_fingerprint_from_request(request)
+        if not verify_fingerprint:
+            # The VTN does not bind venIDs to certificates (it may not even request one, e.g. a
+            # TLS-only test setup): only the signature policy applies.
+            _verify_signature_mode(message_tree, verify_message_signature, None)
+            return
         if connection_fingerprint is None:
             msg = ("Your request must use a client side SSL certificate, of which the "
                    "fingerprint must match the fingerprint that you have given to this VTN.")
             raise errors.NotRegisteredOrAuthorizedError(msg)
-
-        if not verify_fingerprint:
-            # Any trusted certificate is acceptable for any venID; only the signature matters.
-            _verify_signature_mode(message_tree, verify_message_signature, None)
-            return
 
         try:
             ven_id = message_payload.get('ven_id')
