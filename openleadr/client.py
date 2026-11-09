@@ -47,7 +47,7 @@ class OpenADRClient:
     def __init__(self, ven_name, vtn_url, debug=False, cert=None, key=None,
                  passphrase=None, vtn_fingerprint=None, show_fingerprint=True, ca_file=None,
                  allow_jitter=True, ven_id=None, disable_signature=False, check_hostname=True,
-                 event_status_log_period=10, events_clean_up_period=300):
+                 event_status_log_period=10, events_clean_up_period=300, ssl_context=None):
         """
         Initializes a new OpenADR Client (Virtual End Node)
 
@@ -71,6 +71,9 @@ class OpenADRClient:
         :param bool check_hostname: Whether or not to check hostname
         :param int event_status_log_period: Setting the priod of status change logging
         :param int events_clean_up_period: Setting the priod of not relevant events clean up
+        :param ssl.SSLContext ssl_context: A fully configured client-side SSLContext to use for
+                                           HTTPS instead of the one built from cert / key / ca_file
+                                           (lets a test tool restrict TLS versions or cipher suites).
         """
 
         self.ven_name = ven_name
@@ -83,6 +86,7 @@ class OpenADRClient:
         self.check_hostname = check_hostname
         self.event_status_log_period = event_status_log_period
         self.events_clean_up_period = events_clean_up_period
+        self.ssl_context = ssl_context
 
         self.reports = []
         self.report_callbacks = {}              # Holds the callbacks for each specific report
@@ -1321,11 +1325,18 @@ class OpenADRClient:
         if not self.client_session:
             headers = {'content-type': 'application/xml'}
             client_timeout = aiohttp.ClientTimeout(sock_connect=5, sock_read=10)
-            if self.cert_path:
-                ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                ssl_context.load_verify_locations(self.ca_file)
-                ssl_context.load_cert_chain(self.cert_path, self.key_path, self.passphrase)
-                ssl_context.check_hostname = self.check_hostname
+            if self.ssl_context is not None or self.cert_path or self.ca_file:
+                ssl_context = self.ssl_context
+                if ssl_context is None:
+                    ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    if self.ca_file:
+                        ssl_context.load_verify_locations(self.ca_file)
+                    else:
+                        ssl_context.load_default_certs()
+                    if self.cert_path:
+                        ssl_context.load_cert_chain(self.cert_path, self.key_path, self.passphrase)
+                    ssl_context.check_hostname = self.check_hostname
+                    ssl_context.verify_mode = ssl.CERT_REQUIRED
                 connector = aiohttp.TCPConnector(ssl=ssl_context)
                 self.client_session = aiohttp.ClientSession(
                     connector=connector,

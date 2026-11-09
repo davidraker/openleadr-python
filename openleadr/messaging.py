@@ -37,9 +37,14 @@ VERIFIER = XMLVerifier()
 
 XML_SCHEMA_LOCATION = os.path.join(os.path.dirname(__file__), 'schema', 'oadr_20b.xsd')
 
+# Incoming XML comes from the network: never resolve entities (XXE, local file inclusion),
+# never fetch external resources and refuse pathologically large trees.
+SAFE_PARSER_OPTIONS = dict(resolve_entities=False, no_network=True, huge_tree=False, load_dtd=False)
+SAFE_XML_PARSER = etree.XMLParser(**SAFE_PARSER_OPTIONS)
+
 with open(XML_SCHEMA_LOCATION) as file:
     XML_SCHEMA = etree.XMLSchema(etree.parse(file))
-XML_PARSER = etree.XMLParser(schema=XML_SCHEMA)
+XML_PARSER = etree.XMLParser(schema=XML_SCHEMA, **SAFE_PARSER_OPTIONS)
 
 
 def parse_message(data):
@@ -163,15 +168,34 @@ def validate_xml_signature_none(xml_tree):
     assert xml_tree.find('.//{http://www.w3.org/2000/09/xmldsig#}X509Certificate') is None
 
 
+def message_is_signed(xml_tree):
+    """
+    Whether the message carries an XML signature (a KeyInfo/X509Certificate element).
+    """
+    return xml_tree.find('.//{http://www.w3.org/2000/09/xmldsig#}X509Certificate') is not None
+
+
 async def authenticate_message(request, message_tree, message_payload,
                                fingerprint_lookup=None, ven_lookup=None,
-                               verify_message_signature=True):
+                               verify_message_signature=True, verify_fingerprint=True):
+    """
+    Authenticate a message received over TLS: the client certificate must be present, its
+    fingerprint must match the one registered for the venID (unless verify_fingerprint is
+    False), and the XML signature is checked according to verify_message_signature
+    ('none' | 'optional' | 'required', booleans accepted).
+    """
+    verify_message_signature = utils.normalize_signature_mode(verify_message_signature)
     if request.secure and 'ven_id' in message_payload:
         connection_fingerprint = utils.get_cert_fingerprint_from_request(request)
         if connection_fingerprint is None:
             msg = ("Your request must use a client side SSL certificate, of which the "
                    "fingerprint must match the fingerprint that you have given to this VTN.")
             raise errors.NotRegisteredOrAuthorizedError(msg)
+
+        if not verify_fingerprint:
+            # Any trusted certificate is acceptable for any venID; only the signature matters.
+            _verify_signature_mode(message_tree, verify_message_signature, None)
+            return
 
         try:
             ven_id = message_payload.get('ven_id')
@@ -200,22 +224,40 @@ async def authenticate_message(request, message_tree, message_payload,
                    f"does not match the expected fingerprint '{expected_fingerprint}'")
             raise errors.NotRegisteredOrAuthorizedError(msg)
 
-        if verify_message_signature:
-            message_cert = utils.extract_pem_cert(message_tree)
-            message_fingerprint = utils.certificate_fingerprint(message_cert)
-            if message_fingerprint != expected_fingerprint:
-                msg = (f"The fingerprint of the certificate used to sign the message "
-                       f"{message_fingerprint} did not match the fingerprint that this "
-                       f"VTN has for you {expected_fingerprint}. Make sure you use the correct "
-                       "certificate to sign your messages.")
-                raise errors.NotRegisteredOrAuthorizedError(msg)
+        _verify_signature_mode(message_tree, verify_message_signature, expected_fingerprint)
 
-            try:
-                validate_xml_signature(message_tree)
-            except ValueError:
-                msg = ("The message signature did not match the message contents. Please make sure "
-                       "you are using the correct XMLDSig algorithm and C14n canonicalization.")
-                raise errors.NotRegisteredOrAuthorizedError(msg)
+
+def _verify_signature_mode(message_tree, mode, expected_fingerprint):
+    """
+    Apply the signature policy: 'none' ignores signatures, 'optional' verifies one when present,
+    'required' demands one. A missing or wrong signature is an application-layer 463.
+    """
+    if mode == 'none':
+        return
+    signed = message_is_signed(message_tree)
+    if not signed:
+        if mode == 'optional':
+            return
+        raise errors.NotRegisteredOrAuthorizedError(
+            "This VTN requires XML-signed messages (OpenADR 2.0b 'High' security) but the message "
+            "carried no XML signature.")
+
+    message_cert = utils.extract_pem_cert(message_tree)
+    if expected_fingerprint is not None:
+        message_fingerprint = utils.certificate_fingerprint(message_cert)
+        if message_fingerprint != expected_fingerprint:
+            msg = (f"The fingerprint of the certificate used to sign the message "
+                   f"{message_fingerprint} did not match the fingerprint that this "
+                   f"VTN has for you {expected_fingerprint}. Make sure you use the correct "
+                   "certificate to sign your messages.")
+            raise errors.NotRegisteredOrAuthorizedError(msg)
+    try:
+        validate_xml_signature(message_tree)
+    except ValueError:
+        # (signxml's InvalidSignature propagates and is answered with HTTP 403, as before)
+        msg = ("The message signature did not match the message contents. Please make sure "
+               "you are using the correct XMLDSig algorithm and C14n canonicalization.")
+        raise errors.NotRegisteredOrAuthorizedError(msg)
 
 
 def _create_replay_protect():

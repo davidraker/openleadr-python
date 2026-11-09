@@ -55,7 +55,7 @@ class OpenADRServer:
                  http_key=None, http_key_passphrase=None, http_path_prefix='/OpenADR2/Simple/2.0b',
                  requested_poll_freq=timedelta(seconds=10), http_ca_file=None, ven_lookup=None,
                  verify_message_signatures=True, show_server_cert_domain=True,
-                 validate_xml='strict'):
+                 validate_xml='strict', ssl_context=None, verify_fingerprints=True):
         """
         Create a new OpenADR VTN (Server).
 
@@ -80,7 +80,21 @@ class OpenADRServer:
         :param str http_key_passphrase: The passphrase for the HTTP private key.
         :param ven_lookup: A callback that takes a ven_id and returns a dict containing the
                            ven_id, ven_name, fingerprint and registration_id.
-        :param verify_message_signatures: Whether to verify message signatures.
+        :param verify_message_signatures: Whether to verify XML message signatures on TLS
+                                          connections. True / 'required' demands a signature on
+                                          every message (a missing signature is a 463 error),
+                                          'optional' verifies a signature when one is present and
+                                          accepts unsigned messages, False / 'none' never verifies.
+        :param ssl.SSLContext ssl_context: A fully configured server-side SSLContext to use for
+                                           HTTPS. When given, http_cert, http_key, http_ca_file
+                                           and http_key_passphrase are ignored, so the caller
+                                           controls TLS versions, cipher suites, client
+                                           certificate policy and multiple certificate chains.
+        :param bool verify_fingerprints: On TLS connections, require that the client certificate
+                                         fingerprint matches the fingerprint that ven_lookup /
+                                         fingerprint_lookup returns for the venID (default True).
+                                         False still requires a client certificate at the TLS
+                                         layer but accepts any trusted certificate for any venID.
         :param str validate_xml: 'strict' (default) rejects incoming messages that do not
                                  validate against the OpenADR XML schema with an HTTP 400.
                                  'lenient' logs the violation, fires the 'schema_violation'
@@ -93,7 +107,8 @@ class OpenADRServer:
 
         # Globally enable or disable the verification of message
         # signatures. Only used in combination with TLS.
-        VTNService.verify_message_signatures = verify_message_signatures
+        VTNService.verify_message_signatures = utils.normalize_signature_mode(verify_message_signatures)
+        VTNService.verify_fingerprints = bool(verify_fingerprints)
         if validate_xml not in ('strict', 'lenient'):
             raise ValueError("validate_xml must be 'strict' or 'lenient', "
                              f"you provided '{validate_xml}'.")
@@ -124,7 +139,9 @@ class OpenADRServer:
         self.http_path_prefix = http_path_prefix
 
         # Create SSL context for running the server
-        if http_cert and http_key and http_ca_file:
+        if ssl_context is not None:
+            self.ssl_context = ssl_context
+        elif http_cert and http_key and http_ca_file:
             self.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.ssl_context.load_verify_locations(http_ca_file)
             self.ssl_context.verify_mode = ssl.CERT_REQUIRED
@@ -159,10 +176,15 @@ class OpenADRServer:
                            "future version of OpenLEADR. Please see "
                            "https://openleadr.org/docs/server.html#things-you-should-implement.")
             VTNService.fingerprint_lookup = staticmethod(fingerprint_lookup)
+        elif hasattr(VTNService, 'fingerprint_lookup'):
+            # Class-level state from a previous server instance in this process must not leak
+            del VTNService.fingerprint_lookup
         if ven_lookup is None:
             logger.warning("If you provide a 'ven_lookup' to your OpenADRServer() init, OpenLEADR can "
                            "automatically issue ReregistrationRequests for VENs that don't exist in "
                            "your system. Please see https://openleadr.org/docs/server.html#things-you-should-implement.")
+            if hasattr(VTNService, 'ven_lookup'):
+                del VTNService.ven_lookup
         else:
             VTNService.ven_lookup = staticmethod(ven_lookup)
         self.__setattr__ = self.add_handler
