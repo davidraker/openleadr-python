@@ -169,8 +169,10 @@ class OpenADRServer:
                     print(utils.certificate_domain(cert).center(80))
                 print("*" * 80)
                 print("")
-        VTNService._create_message = partial(create_message, cert=cert, key=key,
-                                             passphrase=passphrase)
+        # staticmethod: since Python 3.14 a functools.partial stored on a class binds like a method
+        # and would receive the service instance as the message type.
+        VTNService._create_message = staticmethod(partial(create_message, cert=cert, key=key,
+                                                          passphrase=passphrase))
         if fingerprint_lookup is not None:
             logger.warning("DeprecationWarning: the argument 'fingerprint_lookup' is deprecated and "
                            "is replaced by 'ven_lookup'. 'fingerprint_lookup' will be removed in a "

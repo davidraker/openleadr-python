@@ -10,7 +10,8 @@ import time
 
 from openleadr.messaging import create_message
 
-loop = asyncio.get_event_loop()
+loop = asyncio.new_event_loop()      # Python 3.14: get_event_loop() needs a running loop
+asyncio.set_event_loop(loop)
 loop.set_debug(True)
 
 enable_default_logging()

@@ -68,6 +68,9 @@ Unreleased. Extensions made to support the AHRI 1380 VTN test tool:
   created in the same process (they were class attributes left in place).
 - A request without ``Content-Type: application/xml`` is answered with HTTP 400 as intended (the
   ``HTTPError`` was constructed with the wrong keyword arguments and produced a 500).
+- Python 3.14: the VTN's message factory is stored as a ``staticmethod`` (``functools.partial``
+  objects on a class bind like methods since 3.14, which made every VTN response fail with a
+  ``TypeError``), and ``test_reports.py`` creates its event loop explicitly.
 
 openleadr 0.5.34
 ~~~~~~~~~~~~~~~~
