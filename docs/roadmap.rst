@@ -50,6 +50,23 @@ Unreleased. Extensions made to support the AHRI 1380 VTN test tool:
 - The client accepts ``measurement=None`` for extension reports.
 - The ``signxml`` requirement is relaxed to ``>=3.2.1,<6`` so that current lxml wheels can be used on
   Python 3.13 (``signxml==3.2.1`` forced ``lxml<5``, which has to be compiled from source there).
+- TLS: ``OpenADRServer(ssl_context=...)`` accepts a prebuilt server context (TLS versions, cipher
+  suites, client-certificate policy and several certificate chains under the caller's control);
+  ``OpenADRClient(ssl_context=...)`` likewise, and a client given only ``ca_file`` now verifies the
+  server over HTTPS without a client certificate.
+- ``verify_message_signatures`` accepts ``'none'`` / ``'optional'`` / ``'required'`` (booleans still
+  work). A missing signature under ``'required'`` is answered with an OpenADR 463 instead of an HTTP
+  500; ``'optional'`` verifies a signature when present. ``messaging.message_is_signed`` is new.
+- ``OpenADRServer(verify_fingerprints=False)`` accepts any trusted client certificate for any venID
+  (the application records fingerprints itself); the default behaviour is unchanged.
+- Incoming XML is parsed with ``resolve_entities=False``, ``no_network=True``, ``load_dtd=False`` and
+  ``huge_tree=False`` (``messaging.SAFE_XML_PARSER``), also in the lenient re-parse path.
+- ``utils.certificate_domain`` reports Subject Alternative Names (DNS and IP) before the CN;
+  ``utils.normalize_signature_mode`` is new.
+- Lookup callbacks (``ven_lookup`` / ``fingerprint_lookup``) no longer leak between server instances
+  created in the same process (they were class attributes left in place).
+- A request without ``Content-Type: application/xml`` is answered with HTTP 400 as intended (the
+  ``HTTPError`` was constructed with the wrong keyword arguments and produced a 500).
 
 openleadr 0.5.34
 ~~~~~~~~~~~~~~~~

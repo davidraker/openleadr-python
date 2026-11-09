@@ -25,7 +25,8 @@ from lxml.etree import XMLSyntaxError
 from signxml.exceptions import InvalidSignature
 
 from openleadr import enums, errors, hooks, utils
-from openleadr.messaging import parse_message, validate_xml_schema, authenticate_message
+from openleadr.messaging import parse_message, validate_xml_schema, authenticate_message, \
+    SAFE_XML_PARSER
 
 from dataclasses import is_dataclass, asdict
 
@@ -34,7 +35,8 @@ logger = logging.getLogger('openleadr')
 
 class VTNService:
 
-    verify_message_signatures = True
+    verify_message_signatures = 'required'   # 'none' | 'optional' | 'required'
+    verify_fingerprints = True
     validate_xml_mode = 'strict'    # 'strict': reject schema-invalid messages (HTTP 400);
                                     # 'lenient': log, fire the 'schema_violation' hook and continue.
 
@@ -60,9 +62,9 @@ class VTNService:
             # Check the Content-Type header
             content_type = request.headers.get('content-type', '')
             if not content_type.lower().startswith("application/xml"):
-                raise errors.HTTPError(response_code=HTTPStatus.BAD_REQUEST,
-                                       response_description="The Content-Type header must be application/xml; "
-                                                            f"you provided {request.headers.get('content-type', '')}")
+                raise errors.HTTPError(status=HTTPStatus.BAD_REQUEST,
+                                       description="The Content-Type header must be application/xml; "
+                                                   f"you provided {request.headers.get('content-type', '')}")
             content = await request.read()
             hooks.call('before_parse', content)
 
@@ -77,7 +79,7 @@ class VTNService:
                                f"because validate_xml_mode is 'lenient': {err}")
                 await hooks.call_async('schema_violation', content, err, remote)
                 # Re-parse without schema validation (raises for malformed XML)
-                message_tree = etree.fromstring(content)
+                message_tree = etree.fromstring(content, SAFE_XML_PARSER)
 
             # Parse the message to a type and payload dict
             message_type, message_payload = parse_message(content)
@@ -105,11 +107,13 @@ class VTNService:
                 if hasattr(self, 'fingerprint_lookup'):
                     await authenticate_message(request, message_tree, message_payload,
                                                fingerprint_lookup=self.fingerprint_lookup,
-                                               verify_message_signature=self.verify_message_signatures)
+                                               verify_message_signature=self.verify_message_signatures,
+                                               verify_fingerprint=self.verify_fingerprints)
                 elif hasattr(self, 'ven_lookup'):
                     await authenticate_message(request, message_tree, message_payload,
                                                ven_lookup=self.ven_lookup,
-                                               verify_message_signature=self.verify_message_signatures)
+                                               verify_message_signature=self.verify_message_signatures,
+                                               verify_fingerprint=self.verify_fingerprints)
                 else:
                     logger.error("Could not authenticate this VEN because "
                                  "you did not provide a 'ven_lookup' function. Please see "
