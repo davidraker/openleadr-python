@@ -945,44 +945,38 @@ class OpenADRClient:
         :param payload dict: The oadrCancelReport dict from the VTN (report_request_id,
                              report_to_follow, request_id).
         """
-        report_request_id = payload['report_request_id']
+        report_request_id = payload.get('report_request_id')
+        report_to_follow = payload.get('report_to_follow', False)
         report_request = utils.find_by(self.report_requests, 'report_request_id', report_request_id)
-        if report_request:
-            if len(report_request['r_ids']) > 0:
-                # Update the report one last time before cancelling
-                logging.info(f"Updating one last time report with report_request_id {report_request_id}")
-                await self.update_report(report_request_id)
-                # Wait for the report to be sent
-                await asyncio.sleep(1)
-            if report_request['job']:
-                report_request['job'].remove()
-            logger.info(f"Report with report_request_id {report_request_id} has been cancelled.")
-            service = 'EiReport'
-            message_type = 'oadrCanceledReport'
-            response = {'response_code': 200,
-                        'response_description': 'OK',
-                        'request_id': payload['request_id']}
-            if payload['report_to_follow'] == True:
-                logger.info(f"Report with report_request_id {report_request_id} will be followed by a new report.")
-                # Send oadrCanceledReport with oadrPendingReport message
-                message_payload = {'pending_reports': [{'report_request_id': report_request_id}]}
-                message = self._create_message(message_type,
-                                            response=response,
-                                            ven_id=self.ven_id,
-                                            report_request_id=report_request_id,
-                                            **message_payload)
-                await self.update_report(report_request_id)
-            else:
-                logger.info(f"Report with report_request_id {report_request_id} will not be followed by a new report.")
-                # Send simple oadrCanceledReport message
-                message = self._create_message(message_type,
-                                            response=response,
-                                            ven_id=self.ven_id,
-                                            report_request_id=report_request_id)
-            self.report_requests.remove(report_request)
-            await self._perform_request(service, message)
+        if report_request is None:
+            logger.warning(f"The VTN asked us to cancel report request {report_request_id}, "
+                           "which we do not know.")
         else:
-            logger.error(f"Report with report_request_id {report_request_id} was not found.")
+            # reportToFollow says whether one final report is expected; without it nothing more is sent
+            if report_to_follow and len(report_request['r_ids']) > 0:
+                try:
+                    await self.update_report(report_request_id)
+                except Exception as err:
+                    logger.error(f"Could not send the final report for cancelled report request "
+                                 f"{report_request_id}: {err.__class__.__name__}: {err}")
+            job = report_request.get('job')
+            if job is not None:
+                try:
+                    job.remove()
+                except Exception:
+                    pass
+            self.report_requests.remove(report_request)
+            self.incomplete_reports.pop(report_request_id, None)
+            logger.info(f"Report with report_request_id {report_request_id} has been cancelled.")
+
+        pending_reports = [{'report_request_id': rr['report_request_id']} for rr in self.report_requests]
+        message = self._create_message('oadrCanceledReport',
+                                       response={'response_code': 200,
+                                                 'response_description': 'OK',
+                                                 'request_id': payload.get('request_id')},
+                                       ven_id=self.ven_id,
+                                       pending_reports=pending_reports)
+        await self._perform_request('EiReport', message)
 
     async def _report_queue_worker(self):
         """
