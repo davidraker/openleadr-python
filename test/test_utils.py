@@ -238,6 +238,14 @@ def test_booleanformat():
         assert utils.booleanformat(123)
     assert str(err.value) == "A boolean value must be provided, not 123."
 
+def test_zero_duration_is_written_as_a_duration():
+    assert utils.timedeltaformat(timedelta(0)) == "PT0S"
+    assert utils.parse_duration("PT0S") == timedelta(0)
+    assert utils.parse_duration("P") == timedelta(0)        # what earlier versions wrote
+    assert utils.timedeltaformat(timedelta(minutes=5)) == "PT5M"
+    assert utils.timedeltaformat(timedelta(days=1)) == "P1D"
+
+
 def test_parse_duration():
     assert utils.parse_duration("PT1M") == timedelta(minutes=1)
     assert utils.parse_duration("PT1M5S") == timedelta(minutes=1, seconds=5)
