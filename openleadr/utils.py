@@ -345,6 +345,10 @@ def timedeltaformat(value):
         formatted += f"{minutes}M"
     if seconds:
         formatted += f"{seconds}S"
+    if formatted == "P":
+        # A zero duration (for example reportBackDuration 0, a one-shot report). A bare "P" passes the
+        # schema's pattern but is not a duration in ISO 8601 or RFC 5545, and other parsers reject it.
+        formatted = "PT0S"
     return formatted
 
 
